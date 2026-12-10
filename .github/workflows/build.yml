@@ -1,0 +1,145 @@
+name: Nightly job
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-feather
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    env:
+      CERT_FOLDER: ${{ inputs.cert_folder || vars.CERT_FOLDER || '.' }}
+    steps:
+      - name: Check for updates
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          feather=$(gh release view --repo claration/Feather --json tagName --jq .tagName)
+          certs=$(git ls-remote https://github.com/NexSideloading/certificates.git HEAD | cut -f1)
+          [ -n "$feather" ] && [ -n "$certs" ] || { echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          key="feather=$feather certs=$certs folder=$CERT_FOLDER"
+          body=$(gh release view signed --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          marker=$(printf '%s\n' "$body" | grep -o '<!-- signer: .* -->' | head -n1 || true)
+          skip=false
+          if [ -n "$marker" ] && [[ "$marker" == *"$key "* ]]; then
+            next=$(sed -n 's/.*next-expiry=\([^ ]*\) .*/\1/p' <<< "$marker")
+            if [ -n "$next" ] && python3 -c 'import datetime as d,sys; sys.exit(0 if d.datetime.fromisoformat(sys.argv[1]) > d.datetime.now(d.timezone.utc) else 1)' "$next"; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "Feather $feather, certificates ${certs:0:7}, skip=$skip"
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          persist-credentials: false
+
+      - name: Get certificates from NexCertificates
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          git clone --depth 1 https://github.com/NexSideloading/certificates.git "$RUNNER_TEMP/certs"
+          rm -rf "$RUNNER_TEMP/certs/No P12"
+          echo "CERTS_SHA=$(git -C "$RUNNER_TEMP/certs" rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Download zsign
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/zsign" && cd "$RUNNER_TEMP/zsign"
+          url=https://github.com/zhlynn/zsign/releases/latest/download
+          curl -fsSLO "$url/zsign-linux-x86_64.tar.gz"
+          curl -fsSLO "$url/SHA256SUMS.txt"
+          sha256sum --check --ignore-missing SHA256SUMS.txt
+          tar xzf zsign-linux-x86_64.tar.gz
+          bin=$(find . -type f -name zsign | head -n1)
+          install -D -m 755 "$bin" "$RUNNER_TEMP/bin/zsign"
+
+      - name: Download the latest Feather release and what was already signed
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          feather=$(gh release view --repo claration/Feather --json tagName --jq .tagName)
+          echo "FEATHER=$feather" >> "$GITHUB_ENV"
+          gh release download "$feather" --repo claration/Feather --pattern Feather.ipa \
+            --dir "$RUNNER_TEMP/feather"
+          mkdir "$RUNNER_TEMP/store"
+          if gh release view signed --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download signed --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/store" \
+              || echo "::warning::Could not fetch the stored files, signing everything again"
+          fi
+
+      - name: Sign and build the install page
+        if: steps.check.outputs.skip != 'true'
+        env:
+          RELEASE_URL: ${{ format('https://github.com/{0}/releases/download/signed', github.repository) }}
+        run: |
+          python3 scripts/build.py \
+            --repo "$RUNNER_TEMP/certs" \
+            --folder "$CERT_FOLDER" \
+            --ipa "$RUNNER_TEMP/feather/Feather.ipa" \
+            --release-url "$RELEASE_URL" \
+            --zsign "$RUNNER_TEMP/bin/zsign" \
+            --feather "$FEATHER" \
+            --store "$RUNNER_TEMP/store" \
+            --report "$RUNNER_TEMP/report" \
+            --out site
+
+      - name: Save new files to the release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=signed
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "Signed Feather" --notes ""
+          fi
+          gh release list --limit 200 --json tagName --jq '.[].tagName' | grep '^feather-' | while read -r old; do
+            gh release delete "$old" --cleanup-tag --yes
+          done || true
+          while read -r name; do
+            gh release upload "$tag" "$RUNNER_TEMP/store/$name" --clobber
+          done < "$RUNNER_TEMP/report/changed.txt"
+          gh release view "$tag" --json assets --jq '.assets[].name' | while read -r name; do
+            [ -f "$RUNNER_TEMP/store/$name" ] || gh release delete-asset "$tag" "$name" --yes
+          done
+          next=$(python3 -c 'import json,sys; print(min(e["expires"] for e in json.load(open(sys.argv[1])).values()))' "$RUNNER_TEMP/store/state.json")
+          printf '\n<!-- signer: feather=%s certs=%s folder=%s next-expiry=%s -->\n' "$FEATHER" "$CERTS_SHA" "$CERT_FOLDER" "$next" >> "$RUNNER_TEMP/report/notes.md"
+          gh release edit "$tag" --notes-file "$RUNNER_TEMP/report/notes.md"
+
+      - name: Remove the cloned certificates
+        if: always() && steps.check.outputs.skip != 'true'
+        run: rm -rf "$RUNNER_TEMP/certs"
+
+      - name: Prepare GitHub Pages upload
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+          retention-days: 1
+
+  publish:
+    needs: sign
+    if: needs.sign.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
